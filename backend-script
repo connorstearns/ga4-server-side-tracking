@@ -1,0 +1,676 @@
+<?php
+/**
+ * Plugin Name: Custom Event Tracking (Hardened GA4 Server-Side)
+ * Plugin URI:  https://fiveninestrategy.com
+ * Description: Server-side event tracking → forwards to Server-GTM (GA4 MP) via Cloudflare Worker proxy; adds safe browser transport_url.
+ * Version:     1.2.1
+ * Author:      Connor
+ * License:     GPL v2 or later
+ */
+
+if (!defined('ABSPATH')) exit;
+
+final class CET_Custom_Event_Tracking {
+
+    const RL_WINDOW_SEC = 300;    // 5 minutes
+    const RL_MAX_HITS   = 120;    // per IP+client_id per window
+    private $last_forward_debug = null;
+
+    public function __construct() {
+        add_action('rest_api_init', [$this, 'register_rest_routes']);
+        add_action('wp_ajax_track_event',        [$this, 'handle']);
+        add_action('wp_ajax_nopriv_track_event', [$this, 'handle']);
+        add_action('init', [$this, 'ensure_validation_cookie'], 0);
+        add_action('wp_head', [$this, 'inject_transport_url'], 20);
+        add_filter('rest_authentication_errors', [$this, 'whitelist_rest_namespace'], 1);
+    }
+
+    /** Register all REST routes for this plugin */
+    public function register_rest_routes() {
+        register_rest_route('tracking/v1', '/track', [
+            'methods'             => ['POST', 'GET'],
+            'callback'            => [$this, 'handle'],
+            'permission_callback' => '__return_true',
+            'args' => [
+                'event_name' => ['required' => false, 'type' => 'string'],
+                'client_id'  => ['required' => false, 'type' => 'string'],
+            ],
+        ]);
+
+        register_rest_route('tracking/v1', '/diag-config', [
+            'methods'  => 'GET',
+            'callback' => [$this, 'diag_config'],
+            'permission_callback' => function(){ return current_user_can('manage_options'); },
+        ]);
+    }
+
+    public function whitelist_rest_namespace( $result ) {
+        if ( is_wp_error( $result ) ) {
+            $uri = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
+            if ( strpos($uri, '/wp-json/tracking/v1/') !== false ) {
+                return null;
+            }
+        }
+        return $result;
+    }
+
+    public function whoami( $request ) {
+        $u = wp_get_current_user();
+        nocache_headers();
+        return [
+            'is_user_logged_in' => is_user_logged_in(),
+            'user_login'        => $u && $u->ID ? $u->user_login : null,
+            'caps'              => $u ? array_keys((array)$u->allcaps) : [],
+            'route_host'        => isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : null,
+        ];
+    }
+
+    /** Admin-only: show what the plugin is reading at runtime */
+    public function diag_config() {
+        $mask = function($s){ return $s ? substr($s,0,4) . str_repeat('•', max(0, strlen($s)-6)) . substr($s,-2) : ''; };
+
+        $computed = $this->build_sgtm_url();
+        if ($computed) $computed = preg_replace('/(api_secret=)[^&]+/', '$1•••', $computed);
+
+        return [
+            'CET_SGTM_BASE'      => defined('CET_SGTM_BASE') ? CET_SGTM_BASE : '(not defined)',
+            'CET_SGTM_S2S_BASE'  => defined('CET_SGTM_S2S_BASE') ? CET_SGTM_S2S_BASE : '(not defined)',
+            'GA4_MEASUREMENT_ID' => defined('CET_GA4_MEASUREMENT_ID') ? CET_GA4_MEASUREMENT_ID : '(not defined)',
+            'GA4_API_SECRET'     => $mask(defined('CET_GA4_API_SECRET') ? CET_GA4_API_SECRET : ''),
+            'computed_url'       => $computed,
+        ];
+    }
+
+    /** -----------------------------
+     *  Main handler
+     *  ---------------------------- */
+    public function handle($request) {
+
+        // Simple GET probe
+        if ($request instanceof WP_REST_Request && $request->get_method() === 'GET') {
+            return [
+                'status'          => 'ok',
+                'message'         => 'Tracking endpoint alive. POST JSON to record events.',
+                'endpoint'        => '/wp-json/tracking/v1/track',
+                'required_fields' => ['event_name','client_id'] // legacy shape; MP is also accepted
+            ];
+        }
+
+        try {
+            // Parse JSON
+            if ($request instanceof WP_REST_Request) {
+                $raw_body = $request->get_body();
+                $event    = json_decode($raw_body ?: '{}', true);
+                if (empty($event)) $event = $request->get_json_params();
+                if (empty($event)) $event = $request->get_params();
+            } else {
+                $raw_body = file_get_contents('php://input');
+                $event    = json_decode($raw_body ?: '{}', true);
+            }
+            if (!is_array($event)) $event = [];
+
+            // Detect MP shapes
+            $has_embedded_mp = isset($event['__ga4_mp__']) && is_array($event['__ga4_mp__']);
+            $looks_like_mp   = isset($event['events']) && is_array($event['events']) && isset($event['client_id']);
+
+            // Determine client_id for rate limiting / logging
+            $client_id = $event['client_id'] ?? ($has_embedded_mp ? ($event['__ga4_mp__']['client_id'] ?? null) : null);
+
+            // Legacy validation only if NOT MP
+            if (!$has_embedded_mp && !$looks_like_mp) {
+                if (empty($event['event_name']) || empty($event['client_id'])) {
+                    return new WP_Error('missing_fields','Missing required fields: event_name and client_id',['status'=>400]);
+                }
+            }
+
+            // UA
+            $ua = $_SERVER['HTTP_USER_AGENT'] ?? '';
+            if (empty($event['user_agent'])) {
+                $event['user_agent'] = $ua ?: 'WordPress-CET/1.0';
+            }
+
+            // === IP EXCLUDE (supports CIDR + IPv6; override via filter 'cet_excluded_ips')
+            $client_ip   = $this->get_public_client_ip();
+            $excluded_ips = apply_filters('cet_excluded_ips', [
+                '66.75.225.104',      // exact
+                // '66.75.225.0/24',   // example CIDR
+                // '2a06:98c1::/32',   // example IPv6 CIDR
+            ]);
+            if ($client_ip && $this->ip_matches_list($client_ip, (array)$excluded_ips)) {
+                if (WP_DEBUG) error_log('CET: Filtered IP address: ' . $client_ip);
+                return [
+                    'status'  => 'filtered',
+                    'message' => 'IP address excluded from tracking',
+                    'ip'      => WP_DEBUG ? $client_ip : 'hidden',
+                ];
+            }
+
+            // --- User-Agent bot filter (keep allowlist)
+            $allowUAs = ['Chrome-Lighthouse'];
+            $isAllowlisted = false;
+            foreach ($allowUAs as $allow) {
+                if ($ua !== '' && stripos($ua, $allow) !== false) { $isAllowlisted = true; break; }
+            }
+            $botRegex = '/\b(googlebot|adsbot-google|google-inspectiontool|bingbot|baiduspider|yandex(bot)?|duckduck(bot)?|ahrefs(bot)?|semrush(bot)?|mj12bot|crawler|spider|scrapy|go-http-client|python-requests|java\/\d|curl|wget|uptime|statuscake|pingdom|newrelic|datadog|healthcheck)\b/i';
+            if (!$isAllowlisted && (trim($ua) === '' || preg_match($botRegex, $ua))) {
+                if (WP_DEBUG) error_log('CET: Bot UA filtered: ' . $ua);
+                return [ 'status' => 'filtered', 'message' => 'Bot-like user agent filtered' ];
+            }
+
+            // --- Require validation cookie ---
+            $svt = $_COOKIE['svt'] ?? null;
+            if (!$this->verify_svt($svt, $ua)) {
+                if (WP_DEBUG) error_log('CET: Missing/invalid SVT cookie');
+                return new WP_Error('forbidden','Missing or invalid validation cookie',['status'=>403]);
+            }
+
+            // --- Optional HMAC signature ---
+            if ($this->hmac_required()) {
+                $sig = $this->get_header('X-Track-Signature');
+                if (!$this->verify_hmac($raw_body ?? '', $sig)) {
+                    return new WP_Error('bad_signature','Invalid signature',['status'=>401]);
+                }
+            }
+
+            // Rate limiting (prefer MP’s client_id if present)
+            $rl_id = $client_id ?? 'anon';
+            if (!$this->rate_limit((string)$rl_id)) {
+                return new WP_Error('rate_limited','Too many requests',['status'=>429]);
+            }
+
+            // Enrich + sanitize
+            $event = $this->enhance($event);
+            $event = $this->strip_pii($event);
+
+            // Forward to sGTM / GA4
+            $ok = $this->forward($event);
+
+            // Pick an event name for response
+            $evtname = $event['event_name']
+                ?? ($event['__ga4_mp__']['events'][0]['name'] ?? ($event['events'][0]['name'] ?? 'unknown'));
+
+            if (WP_DEBUG) error_log('CET tracked: '.$evtname.' (ok='.($ok?'1':'0').')');
+
+            $out = [
+                'status'    => $ok ? 'success' : 'error',
+                'message'   => $ok ? 'Event forwarded' : 'Forwarding failed',
+                'event'     => $evtname,
+                'forwarded' => (bool)$ok,
+            ];
+            if (defined('WP_DEBUG') && WP_DEBUG && !$ok && $this->last_forward_debug) {
+                $out['debug'] = $this->last_forward_debug;
+            }
+            return $out;
+
+        } catch (\Throwable $e) {
+            error_log('CET error: '.$e->getMessage());
+            return new WP_Error('server_error','Tracking failed',['status'=>500]);
+        }
+    }
+
+    /** -----------------------------
+     *  Enrichment (server-side)
+     *  ---------------------------- */
+    private function enhance(array $e): array {
+        $e['server_timestamp'] = time();
+        $e['server_time_iso']  = date('c');
+        $e['ip_address']       = $this->get_public_client_ip();
+        if (empty($e['user_agent'])) {
+            $e['user_agent'] = isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field($_SERVER['HTTP_USER_AGENT']) : '';
+        }
+
+        if (is_user_logged_in()) {
+            $u = wp_get_current_user();
+            $e['user_id']   = (int)$u->ID;
+            $e['user_role'] = implode(',', array_map('sanitize_key', (array)$u->roles));
+        } else {
+            $e['user_id']   = null;
+            $e['user_role'] = 'guest';
+        }
+
+        $e['site_url']   = get_site_url();
+        $e['wp_version'] = get_bloginfo('version');
+
+        if (empty($e['timestamp'])) {
+            $e['timestamp'] = (int) round(microtime(true) * 1000);
+        }
+
+        return $e;
+    }
+
+    /** -----------------------------
+     *  Basic PII stripping
+     *  ---------------------------- */
+    private function strip_pii(array $e): array {
+        $bad_keys = ['email','e-mail','phone','first_name','last_name','full_name','address','ssn'];
+        foreach ($bad_keys as $k) { if (isset($e[$k])) unset($e[$k]); }
+        return $e;
+    }
+
+    /** -----------------------------
+     *  Rate limiting (IP + client)
+     *  ---------------------------- */
+    private function rate_limit(string $client_id): bool {
+        $ip  = $this->get_public_client_ip() ?: '0.0.0.0';
+        $key = 'cet_rl_' . md5($ip . '|' . $client_id);
+        $hits = (int) get_transient($key);
+        if ($hits > self::RL_MAX_HITS) return false;
+        set_transient($key, $hits + 1, self::RL_WINDOW_SEC);
+        return true;
+    }
+
+    /** -----------------------------
+     *  Forward to sGTM GA4 MP via proxy Worker
+     *  ---------------------------- */
+    private function forward(array $event): bool {
+        $this->last_forward_debug = null;
+
+        $url = $this->build_sgtm_url();
+        if (!$url) {
+            $this->last_forward_debug = ['error' => 'No sGTM URL. Check CET_SGTM_BASE / CET_GA4_* constants.'];
+            return false;
+        }
+
+        $payload = $this->to_ga4($event);
+
+        $headers = [
+            'Content-Type' => 'application/json',
+            'User-Agent'   => $event['user_agent'] ?? ($_SERVER['HTTP_USER_AGENT'] ?? 'WordPress-CET/1.0'),
+        ];
+        if (!empty($event['ip_address'])) $headers['X-Forwarded-For'] = $event['ip_address'];
+        if (!empty($_COOKIE['svt']))      $headers['X-SVT']           = $_COOKIE['svt'];
+
+        $resp = wp_remote_post($url, [
+            'headers'     => $headers,
+            'body'        => wp_json_encode($payload),
+            'timeout'     => 10,
+            'sslverify'   => true,
+            'redirection' => 0,
+        ]);
+
+        $mask_url = function($u) {
+            $p = wp_parse_url($u);
+            if (!isset($p['query'])) return $u;
+            parse_str($p['query'], $q);
+            if (!empty($q['api_secret'])) {
+                $s = (string)$q['api_secret'];
+                $q['api_secret'] = substr($s, 0, 4) . str_repeat('•', max(0, strlen($s)-6)) . substr($s, -2);
+                $p['query'] = http_build_query($q, '', '&', PHP_QUERY_RFC3986);
+                $u = (isset($p['scheme'])?$p['scheme'].'://':'') . ($p['host']??'') . (isset($p['path'])?$p['path']:'') . '?' . $p['query'];
+            }
+            return $u;
+        };
+
+        if (is_wp_error($resp)) {
+            $this->last_forward_debug = [
+                'url'   => $mask_url($url),
+                'error' => $resp->get_error_message(),
+            ];
+            return false;
+        }
+
+        $code = (int) wp_remote_retrieve_response_code($resp);
+        $body = (string) wp_remote_retrieve_body($resp);
+
+        if ($code >= 200 && $code < 300) return true;
+
+        $this->last_forward_debug = [
+            'url'  => $mask_url($url),
+            'code' => $code,
+            'body' => $body,
+        ];
+        return false;
+    }
+
+    /** -----------------------------
+     *  Build sGTM MP URL on proxy host
+     *  ---------------------------- */
+    private function build_sgtm_url(): string {
+        $base = defined('CET_SGTM_S2S_BASE') && CET_SGTM_S2S_BASE ? CET_SGTM_S2S_BASE
+              : (defined('CET_SGTM_BASE') ? CET_SGTM_BASE : apply_filters('cet_sgtm_base', ''));
+
+        $mid  = defined('CET_GA4_MEASUREMENT_ID') ? CET_GA4_MEASUREMENT_ID : '';
+        $sec  = defined('CET_GA4_API_SECRET')      ? CET_GA4_API_SECRET      : '';
+        if (!$base || !$mid || !$sec) return '';
+
+        $base = rtrim($base, '/');
+        $qs   = http_build_query(['measurement_id'=>$mid,'api_secret'=>$sec], '', '&', PHP_QUERY_RFC3986);
+        return $base . '/mp/collect?' . $qs;
+    }
+
+    /** -----------------------------
+     *  Convert to GA4 MP JSON
+     *  ---------------------------- */
+    private function to_ga4(array $e): array {
+        $mid = defined('CET_GA4_MEASUREMENT_ID') ? CET_GA4_MEASUREMENT_ID : '';
+        $sec = defined('CET_GA4_API_SECRET')     ? CET_GA4_API_SECRET     : '';
+
+        // 1) Pass-through GA4 MP-shaped payloads
+        if (isset($e['__ga4_mp__']) && is_array($e['__ga4_mp__'])) $e = $e['__ga4_mp__'];
+        if (isset($e['events']) && is_array($e['events']) && isset($e['client_id'])) {
+            $e['measurement_id']   = $mid;
+            $e['api_secret']       = $sec;
+            if (!isset($e['timestamp_micros'])) $e['timestamp_micros'] = (int) (microtime(true) * 1e6);
+            return $e;
+        }
+
+        // 2) Legacy → GA4
+        $timestamp_micros = isset($e['timestamp'])
+            ? ((int) $e['timestamp']) * 1000
+            : (int) (microtime(true) * 1e6);
+
+        $ga_session_id     = $e['ga_session_id']     ?? ($e['session_id'] ?? '');
+        $ga_session_number = isset($e['ga_session_number']) ? (int)$e['ga_session_number'] : null;
+
+        $params = [
+            'page_location'     => $e['page_url']          ?? '',
+            'page_title'        => $e['page_title']        ?? '',
+            'page_referrer'     => $e['referrer']          ?? '',
+            'language'          => $e['language']          ?? '',
+            'screen_resolution' => $e['screen_resolution'] ?? '',
+            'ga_session_id'     => $ga_session_id,
+        ];
+        if (!empty($ga_session_number)) $params['ga_session_number'] = $ga_session_number;
+
+        if (!empty($e['source']))   $params['campaign_source']  = $e['source'];
+        if (!empty($e['medium']))   $params['campaign_medium']  = $e['medium'];
+        if (!empty($e['campaign'])) $params['campaign_name']    = $e['campaign'];
+        if (!empty($e['term']))     $params['campaign_term']    = $e['term'];
+        if (!empty($e['content']))  $params['campaign_content'] = $e['content'];
+
+        foreach (['gclid','dclid','gbraid','wbraid','fbclid'] as $k) {
+            if (!empty($e[$k])) $params[$k] = $e[$k];
+        }
+
+        if (!empty($e['landing_page']))     $params['landing_page']     = $e['landing_page'];
+        if (!empty($e['landing_referrer'])) $params['landing_referrer'] = $e['landing_referrer'];
+
+        switch ($e['event_name'] ?? '') {
+            case 'file_download':
+                if (!empty($e['file_extension'])) $params['file_extension'] = $e['file_extension'];
+                if (!empty($e['file_name']))      $params['file_name']      = $e['file_name'];
+                if (!empty($e['download_url']))   $params['download_url']   = $e['download_url'];
+                if (!empty($e['click_url']))      $params['link_url']       = $e['click_url'];
+                break;
+
+            case 'outbound_click':
+                if (!empty($e['destination_domain'])) $params['link_domain'] = $e['destination_domain'];
+                if (!empty($e['click_url']))          $params['link_url']    = $e['click_url'];
+                if (!empty($e['element_text']))       $params['link_text']   = $e['element_text'];
+                break;
+
+            case 'scroll':
+                if (isset($e['scroll_depth'])) $params['scroll_depth'] = (int)$e['scroll_depth'];
+                break;
+
+            case 'click':
+                if (!empty($e['element_class'])) $params['link_classes'] = $e['element_class'];
+                if (!empty($e['element_id']))    $params['link_id']      = $e['element_id'];
+                if (!empty($e['element_text']))  $params['link_text']    = $e['element_text'];
+                if (!empty($e['click_url']))     $params['link_url']     = $e['click_url'];
+                if (!empty($e['track_id']))      $params['custom_track_id'] = $e['track_id'];
+                break;
+
+            case 'page_unload':
+                if (isset($e['time_on_page'])) $params['time_on_page_ms'] = max(0, (int)$e['time_on_page']);
+                break;
+
+            case 'user_engagement':
+                $et = isset($e['engagement_time_msec']) ? (int)$e['engagement_time_msec'] : 10000;
+                $params['engagement_time_msec'] = max(1, $et);
+                break;
+
+            case 'purchase':
+                $params['currency']       = $e['currency']       ?? 'USD';
+                $params['value']          = isset($e['value']) ? (float)$e['value'] : 0.0;
+                if (!empty($e['transaction_id'])) $params['transaction_id'] = $e['transaction_id'];
+                if (isset($e['tax']))      $params['tax']      = (float)$e['tax'];
+                if (isset($e['shipping'])) $params['shipping'] = (float)$e['shipping'];
+                if (!empty($e['items']) && is_array($e['items'])) $params['items'] = $e['items'];
+                break;
+
+            case 'add_to_cart':
+            case 'remove_from_cart':
+            case 'begin_checkout':
+            case 'view_item':
+                $params['currency'] = $e['currency'] ?? 'USD';
+                if (isset($e['value'])) $params['value'] = (float)$e['value'];
+                if (!empty($e['item_id']))       $params['item_id']       = $e['item_id'];
+                if (!empty($e['item_name']))     $params['item_name']     = $e['item_name'];
+                if (!empty($e['item_category'])) $params['item_category'] = $e['item_category'];
+                if (!empty($e['items']) && is_array($e['items'])) $params['items'] = $e['items'];
+                break;
+        }
+
+        $params = array_filter($params, function ($v) { return $v !== '' && $v !== null; });
+
+        $payload = [
+            'measurement_id'   => $mid,
+            'api_secret'       => $sec,
+            'client_id'        => $e['client_id'] ?? '',
+            'timestamp_micros' => $timestamp_micros,
+            'events'           => [[
+                'name'   => $e['event_name'] ?? 'event',
+                'params' => $params,
+            ]],
+        ];
+
+        // Consent Mode v2 (optional)
+        $consent = [];
+        if (!empty($e['ad_user_data']))       $consent['ad_user_data']       = $e['ad_user_data'];
+        if (!empty($e['ad_personalization'])) $consent['ad_personalization'] = $e['ad_personalization'];
+        if ($consent) $payload['consent'] = $consent;
+
+        return $payload;
+    }
+
+    /** -----------------------------
+     *  Front-end injector (transport_url)
+     *  ---------------------------- */
+    public function inject_transport_url() {
+        if (defined('CET_DISABLE_FRONTEND_TRANSPORT') && CET_DISABLE_FRONTEND_TRANSPORT) return;
+        if (is_admin()) return;
+
+        $base = defined('CET_SGTM_BASE') ? CET_SGTM_BASE : apply_filters('cet_sgtm_base', '');
+        $mid  = defined('CET_GA4_MEASUREMENT_ID') ? CET_GA4_MEASUREMENT_ID : '';
+        if (!$base || !$mid) return;
+
+        $transport = esc_url_raw(rtrim($base, '/'));
+        $mid_js    = esc_js($mid);
+
+        $emit_loader = !defined('CET_EMIT_GTAG_LOADER') || CET_EMIT_GTAG_LOADER;
+        ?>
+        <?php if ($emit_loader): ?>
+        <script async src="https://www.googletagmanager.com/gtag/js?id=<?php echo $mid_js; ?>"></script>
+        <?php endif; ?>
+        <script>
+          window.dataLayer = window.dataLayer || [];
+          function gtag(){dataLayer.push(arguments);}
+          gtag('js', new Date());
+          gtag('config', '<?php echo $mid_js; ?>', {
+            transport_url: '<?php echo $transport; ?>',
+            send_page_view: false
+          });
+        </script>
+        <?php
+    }
+
+    /** -----------------------------
+     *  SVT cookie mint/verify
+     *  ---------------------------- */
+    public function ensure_validation_cookie() {
+        if (is_admin() || php_sapi_name() === 'cli') return;
+        if (defined('REST_REQUEST') && REST_REQUEST) return;
+        if (headers_sent()) return;
+
+        $ua = isset($_SERVER['HTTP_USER_AGENT']) ? $_SERVER['HTTP_USER_AGENT'] : '';
+        if (empty($_COOKIE['svt']) || !$this->verify_svt($_COOKIE['svt'], $ua)) {
+            $svt = $this->mint_svt($ua);
+            @setcookie('svt', $svt, [
+                'expires'  => time() + 30 * DAY_IN_SECONDS,
+                'path'     => defined('COOKIEPATH') ? COOKIEPATH : '/',
+                'domain'   => defined('COOKIE_DOMAIN') ? COOKIE_DOMAIN : '',
+                'secure'   => is_ssl(),
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+            $_COOKIE['svt'] = $svt;
+        }
+    }
+
+    private function mint_svt(string $ua): string {
+        $secret = defined('CET_SVT_SECRET') ? CET_SVT_SECRET : '';
+        $nonce  = bin2hex(random_bytes(8));
+        $day    = (string) floor(time() / DAY_IN_SECONDS);
+        $base   = $nonce . '.' . $day;
+        $hmac   = $secret ? hash_hmac('sha256', $base . '|' . substr($ua, 0, 120), $secret) : '';
+        return $base . '.' . $hmac;
+    }
+
+    private function verify_svt(?string $svt, ?string $ua = ''): bool {
+        if (!$svt) return false;
+        $parts = explode('.', $svt);
+        if (count($parts) !== 3) return false;
+        list($nonce, $day, $hmac) = $parts;
+
+        $secret = defined('CET_SVT_SECRET') ? CET_SVT_SECRET : '';
+        if (!$secret) return true;
+
+        $ua = (string) $ua;
+        for ($d = (int)$day - 1; $d <= (int)$day + 1; $d++) {
+            $expected = hash_hmac('sha256', $nonce . '.' . $d . '|' . substr($ua, 0, 120), $secret);
+            if (hash_equals($expected, $hmac)) return true;
+        }
+        return false;
+    }
+
+    /** -----------------------------
+     *  Utility: IP & headers & HMAC
+     *  ---------------------------- */
+
+    /**
+     * Best-guess PUBLIC client IP (IPv4/IPv6) behind proxies/CDNs.
+     * Falls back to first valid IP if no public IP found.
+     */
+    private function get_public_client_ip(): ?string {
+        $candidates = [];
+
+        // 1) CDN / proxy-specific (authoritative if present)
+        foreach (['HTTP_CF_CONNECTING_IP','HTTP_TRUE_CLIENT_IP'] as $h) {
+            if (!empty($_SERVER[$h])) $candidates[] = $_SERVER[$h];
+        }
+
+        // 2) Standard proxy header (left-most is original client)
+        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            foreach (explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']) as $ip) {
+                $candidates[] = trim($ip);
+            }
+        }
+
+        // 3) Other fallbacks
+        foreach (['HTTP_X_REAL_IP','HTTP_CLIENT_IP','REMOTE_ADDR'] as $h) {
+            if (!empty($_SERVER[$h])) $candidates[] = $_SERVER[$h];
+        }
+
+        // Normalize + return first PUBLIC IP
+        foreach ($candidates as $ip) {
+            $ip = $this->normalize_ip($ip);
+            if ($this->is_public_ip($ip)) return $ip;
+        }
+
+        // Fallback to first valid IP (may be private)
+        foreach ($candidates as $ip) {
+            $ip = $this->normalize_ip($ip);
+            if (filter_var($ip, FILTER_VALIDATE_IP)) return $ip;
+        }
+        return null;
+    }
+
+    private function normalize_ip(string $ip): string {
+        $ip = trim($ip);
+        if ($ip === '') return $ip;
+
+        // Strip IPv6 [addr]:port
+        if ($ip[0] === '[') {
+            $end = strpos($ip, ']');
+            if ($end !== false) $ip = substr($ip, 1, $end - 1);
+            return $ip;
+        }
+
+        // If it looks like IPv4:port, strip port
+        if (strpos($ip, ':') !== false && substr_count($ip, ':') === 1) {
+            $ip = preg_replace('/:\d+$/', '', $ip);
+        }
+        return $ip;
+    }
+
+    private function is_public_ip(string $ip): bool {
+        return (bool) filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
+    }
+
+    /**
+     * Match an IP against exact IPs or CIDR ranges (IPv4/IPv6).
+     */
+    private function ip_matches_list(string $ip, array $list): bool {
+        foreach ($list as $entry) {
+            $entry = trim((string)$entry);
+            if ($entry === '') continue;
+
+            if (strpos($entry, '/') === false) {
+                // Exact match (case-insensitive for IPv6)
+                if (strcasecmp($ip, $entry) === 0) return true;
+                continue;
+            }
+            if ($this->ip_in_cidr($ip, $entry)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * CIDR match using inet_pton bit masks (IPv4/IPv6).
+     */
+    private function ip_in_cidr(string $ip, string $cidr): bool {
+        [$subnet, $maskBits] = explode('/', $cidr, 2);
+        $maskBits = (int)$maskBits;
+
+        $ipBin     = @inet_pton($ip);
+        $subnetBin = @inet_pton($subnet);
+        if ($ipBin === false || $subnetBin === false) return false;
+
+        $len   = strlen($subnetBin); // 4 for v4, 16 for v6
+        $bytes = intdiv($maskBits, 8);
+        $bits  = $maskBits % 8;
+
+        if ($bytes && strncmp($ipBin, $subnetBin, $bytes) !== 0) return false;
+        if ($bits === 0) return true;
+
+        $maskByte = chr(0xFF << (8 - $bits) & 0xFF);
+        return (ord($ipBin[$bytes]) & ord($maskByte)) === (ord($subnetBin[$bytes]) & ord($maskByte));
+    }
+
+    private function get_header(string $name): ?string {
+        $key = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
+        return isset($_SERVER[$key]) ? sanitize_text_field($_SERVER[$key]) : null;
+    }
+
+    private function hmac_required(): bool {
+        $secret = defined('CET_HMAC_SECRET') ? CET_HMAC_SECRET : apply_filters('cet_hmac_secret', '');
+        return !empty($secret);
+    }
+
+    private function verify_hmac(string $body, ?string $sig): bool {
+        $secret = defined('CET_HMAC_SECRET') ? CET_HMAC_SECRET : apply_filters('cet_hmac_secret', '');
+        if (!$secret) return true;
+        if (!$sig)    return false;
+        $calc = hash_hmac('sha256', $body, $secret);
+        $sig  = preg_replace('/^sha256=/', '', $sig);
+        return hash_equals($calc, $sig);
+    }
+}
+
+// Bootstrap
+new CET_Custom_Event_Tracking();
+
+// Flush rewrite on activation/deactivation
+register_activation_hook(__FILE__, function(){ flush_rewrite_rules(); });
+register_deactivation_hook(__FILE__, function(){ flush_rewrite_rules(); });
